@@ -6,6 +6,11 @@ name: Публикация сайта
 
 on:
   workflow_dispatch:
+    inputs:
+      notify_yandex:
+        description: Отправить страницы из sitemap.xml в Яндекс после публикации
+        type: boolean
+        default: false
   push:
     branches: [main]
   # Каждый час: подхватить изменения из Green_site и обновить ленту новостей
@@ -25,6 +30,8 @@ concurrency:
 env:
   SITE_URL: ${{ vars.SITE_URL || 'https://monster-51.github.io' }}
   BASE_PATH: ${{ vars.BASE_PATH || '/greenfolder-site' }}
+  # Это публичный ключ IndexNow. Робот сверяет его с файлом на сайте.
+  INDEXNOW_KEY: e9d7844e56a3769c6ade500d64a713f3
 
 jobs:
   build:
@@ -54,6 +61,9 @@ jobs:
           echo "Прошлая лента: ${PREVIOUS_NEWS_URL:-нет}"
           npm run news
       - run: npm run build
+      - name: Разместить файл подтверждения IndexNow в корне сайта
+        if: env.SITE_URL == 'https://greenfolder.ru' && env.BASE_PATH == '/'
+        run: printf '%s' "$INDEXNOW_KEY" > "dist/$INDEXNOW_KEY.txt"
       - uses: actions/upload-pages-artifact@v3
         with:
           path: dist
@@ -67,6 +77,57 @@ jobs:
     steps:
       - id: deployment
         uses: actions/deploy-pages@v4
+
+  yandex:
+    name: Отправить страницы в Яндекс
+    needs: deploy
+    if: github.event_name == 'workflow_dispatch' && inputs.notify_yandex
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Проверить опубликованный ключ и отправить карту через IndexNow
+        run: |
+          python3 - <<'PY'
+          import json, os, time
+          from urllib.error import URLError
+          from urllib.request import Request, urlopen
+          from xml.etree import ElementTree
+
+          host = 'greenfolder.ru'
+          site = 'https://' + host
+          key = os.environ['INDEXNOW_KEY']
+          if os.environ['SITE_URL'] != site or os.environ['BASE_PATH'] != '/':
+              raise SystemExit('Отправка доступна только для корня greenfolder.ru')
+
+          def read(path):
+              with urlopen(site + path, timeout=15) as response:
+                  if response.url != site + path:
+                      raise SystemExit('Неожиданное перенаправление: ' + response.url)
+                  return response.read()
+
+          # Дождаться обновления кеша GitHub Pages при первой публикации.
+          for attempt in range(6):
+              try:
+                  if read('/' + key + '.txt').decode().strip() == key:
+                      break
+              except URLError:
+                  if attempt == 5:
+                      raise
+              time.sleep(10)
+          else:
+              raise SystemExit('Содержимое файла не совпало с ключом IndexNow')
+
+          root = ElementTree.fromstring(read('/sitemap.xml'))
+          urls = list(dict.fromkeys(node.text for node in root.findall('{*}url/{*}loc')))
+          if not 1 <= len(urls) <= 10000 or any(not u or not u.startswith(site + '/') for u in urls):
+              raise SystemExit('Проверьте адреса и количество страниц в sitemap.xml')
+          body = json.dumps({'host': host, 'key': key, 'urlList': urls}).encode()
+          request = Request('https://yandex.com/indexnow', data=body, headers={'Content-Type': 'application/json'})
+          with urlopen(request, timeout=30) as response:
+              if response.url != request.full_url or response.status not in (200, 202):
+                  raise SystemExit('Неожиданный ответ Яндекса: ' + str(response.status))
+              print(f'Яндекс принял запрос для {len(urls)} страниц, HTTP {response.status}')
+          PY
 
   # GitHub отключает расписание в репозитории без коммитов через 60 дней; этот шаг продлевает его.
   keepalive:
